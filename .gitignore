@@ -1,0 +1,21 @@
+# Secrets
+.env
+*.env
+!.env.example
+deploy/compose/.env
+
+# Build
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Éditeurs / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Node / Rust (milestones suivants)
+node_modules/
+target/
