@@ -1,0 +1,7 @@
+.git
+.github
+docs
+learning
+apps
+**/*_test.go
+deploy/compose/.env

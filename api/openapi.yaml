@@ -1,0 +1,647 @@
+openapi: 3.1.0
+info:
+  title: Fanalahidy Control Plane API
+  version: 0.1.0
+  summary: Multi-tenant IAM where access follows responsibility.
+  description: |
+    API du control plane de Fanalahidy (milestone M1).
+
+    **Authentification (temporaire)** : jeton de développement `Authorization: Bearer <CP_DEV_ADMIN_TOKEN>`.
+    Il sera remplacé par des jetons OIDC émis par Authentik en M2.
+
+    **Tenant** : les routes `/v1/*` exigent l'en-tête `X-Tenant` (slug). En M2, le tenant viendra
+    du sous-domaine et sera vérifié contre le claim `tid` du jeton.
+
+    **Erreurs** : format Problem Details (RFC 9457), `application/problem+json`.
+    Un objet d'un autre tenant répond 404, exactement comme un objet inexistant.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://127.0.0.1:8080
+    description: Développement local (docker compose)
+security:
+  - devToken: []
+tags:
+  - name: health
+    description: Sondes liveness / readiness
+  - name: tenants
+    description: Registre des tenants (super-admin)
+  - name: zones
+    description: Types de zones et arbre des zones (ltree)
+  - name: users
+    description: Identités et rattachements aux zones
+  - name: roles
+    description: Rôles, affectations par zone et rôles effectifs
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      operationId: healthz
+      summary: Liveness
+      security: []
+      responses:
+        "200": { description: Le processus répond, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /readyz:
+    get:
+      tags: [health]
+      operationId: readyz
+      summary: Readiness (base de données joignable)
+      security: []
+      responses:
+        "200": { description: Prêt, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: Base indisponible, content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } } }
+
+  /admin/tenants:
+    get:
+      tags: [tenants]
+      operationId: listTenants
+      summary: Lister les tenants
+      parameters: [{ $ref: "#/components/parameters/Limit" }, { $ref: "#/components/parameters/Cursor" }]
+      responses:
+        "200": { description: Page de tenants, content: { application/json: { schema: { $ref: "#/components/schemas/TenantPage" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [tenants]
+      operationId: createTenant
+      summary: Créer un tenant (avec gabarit de zones optionnel)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/TenantCreate" } } }
+      responses:
+        "201": { description: Créé, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /admin/tenants/{slug}:
+    parameters:
+      - { name: slug, in: path, required: true, schema: { $ref: "#/components/schemas/Slug" } }
+    get:
+      tags: [tenants]
+      operationId: getTenant
+      summary: Lire un tenant
+      responses:
+        "200": { description: Tenant, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [tenants]
+      operationId: updateTenant
+      summary: Modifier un tenant
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/TenantUpdate" } } }
+      responses:
+        "200": { description: Modifié, content: { application/json: { schema: { $ref: "#/components/schemas/Tenant" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+
+  /v1/zone-types:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [zones]
+      operationId: listZoneTypes
+      summary: Lister les types de zones
+      responses:
+        "200": { description: Types, content: { application/json: { schema: { $ref: "#/components/schemas/ZoneTypeList" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [zones]
+      operationId: createZoneType
+      summary: Créer un type de zone (le parent est immuable)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ZoneTypeCreate" } } }
+      responses:
+        "201": { description: Créé, content: { application/json: { schema: { $ref: "#/components/schemas/ZoneType" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/zone-types/{id}:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    patch:
+      tags: [zones]
+      operationId: updateZoneType
+      summary: Renommer un type de zone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [label], properties: { label: { type: string, minLength: 1, maxLength: 100 } } }
+      responses:
+        "200": { description: Modifié, content: { application/json: { schema: { $ref: "#/components/schemas/ZoneType" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+    delete:
+      tags: [zones]
+      operationId: deleteZoneType
+      summary: Supprimer un type inutilisé
+      responses:
+        "204": { description: Supprimé }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /v1/zones:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [zones]
+      operationId: listZones
+      summary: Lister les zones racines ou les enfants d'une zone
+      parameters:
+        - { name: parent_id, in: query, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/Limit" }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200": { description: Page de zones, content: { application/json: { schema: { $ref: "#/components/schemas/ZonePage" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    post:
+      tags: [zones]
+      operationId: createZone
+      summary: Créer une zone (chemin ltree calculé côté serveur)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/ZoneCreate" } } }
+      responses:
+        "201": { description: Créée, content: { application/json: { schema: { $ref: "#/components/schemas/Zone" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/zones/{id}:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [zones]
+      operationId: getZone
+      summary: Lire une zone
+      responses:
+        "200": { description: Zone, content: { application/json: { schema: { $ref: "#/components/schemas/Zone" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [zones]
+      operationId: renameZone
+      summary: Renommer une zone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, minLength: 1, maxLength: 200 } } }
+      responses:
+        "200": { description: Modifiée, content: { application/json: { schema: { $ref: "#/components/schemas/Zone" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/zones/{id}/move:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [zones]
+      operationId: moveZone
+      summary: Déplacer une zone et tout son sous-arbre
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [parent_id], properties: { parent_id: { type: string, format: uuid } } }
+      responses:
+        "200": { description: Déplacée, content: { application/json: { schema: { $ref: "#/components/schemas/Zone" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/zones/{id}/archive:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [zones]
+      operationId: archiveZone
+      summary: Archiver une zone sans enfant actif
+      responses:
+        "200": { description: Archivée, content: { application/json: { schema: { $ref: "#/components/schemas/Zone" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /v1/zones/{id}/descendants:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [zones]
+      operationId: zoneDescendants
+      summary: Tous les descendants d'une zone
+      responses:
+        "200": { description: Descendants, content: { application/json: { schema: { $ref: "#/components/schemas/ZoneList" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/zones/{id}/ancestors:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [zones]
+      operationId: zoneAncestors
+      summary: Ancêtres d'une zone, de la racine au parent
+      responses:
+        "200": { description: Ancêtres, content: { application/json: { schema: { $ref: "#/components/schemas/ZoneList" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/users:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [users]
+      operationId: listUsers
+      summary: Lister les utilisateurs
+      parameters: [{ $ref: "#/components/parameters/Limit" }, { $ref: "#/components/parameters/Cursor" }]
+      responses:
+        "200": { description: Page d'utilisateurs, content: { application/json: { schema: { $ref: "#/components/schemas/UserPage" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [users]
+      operationId: createUser
+      summary: Créer un utilisateur
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UserCreate" } } }
+      responses:
+        "201": { description: Créé, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/users/{id}:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [users]
+      operationId: getUser
+      summary: Lire un utilisateur
+      responses:
+        "200": { description: Utilisateur, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [users]
+      operationId: updateUser
+      summary: Modifier nom ou statut (jamais les rôles)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UserUpdate" } } }
+      responses:
+        "200": { description: Modifié, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/users/{id}/zones:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [users]
+      operationId: listMemberships
+      summary: Rattachements en cours
+      responses:
+        "200": { description: Rattachements, content: { application/json: { schema: { $ref: "#/components/schemas/MembershipList" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [users]
+      operationId: addMembership
+      summary: Rattacher à une zone
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/MembershipCreate" } } }
+      responses:
+        "201": { description: Rattaché, content: { application/json: { schema: { $ref: "#/components/schemas/Membership" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/users/{id}/role-assignments:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [roles]
+      operationId: listUserAssignments
+      summary: Affectations actives d'un utilisateur
+      responses:
+        "200": { description: Affectations, content: { application/json: { schema: { $ref: "#/components/schemas/AssignmentList" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v1/users/{id}/effective-roles:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    get:
+      tags: [roles]
+      operationId: effectiveRoles
+      summary: Rôles effectifs sur une zone (directs ou hérités), avec leur origine
+      parameters:
+        - { name: zone_id, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Rôles effectifs, content: { application/json: { schema: { $ref: "#/components/schemas/EffectiveRoleList" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v1/roles:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [roles]
+      operationId: listRoles
+      summary: Lister les rôles
+      responses:
+        "200": { description: Rôles, content: { application/json: { schema: { $ref: "#/components/schemas/RoleList" } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [roles]
+      operationId: createRole
+      summary: Créer un rôle
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/RoleCreate" } } }
+      responses:
+        "201": { description: Créé, content: { application/json: { schema: { $ref: "#/components/schemas/Role" } } } }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/role-assignments:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    post:
+      tags: [roles]
+      operationId: assignRole
+      summary: Affecter un rôle sur une zone (raison obligatoire)
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AssignmentCreate" } } }
+      responses:
+        "201": { description: Affecté, content: { application/json: { schema: { $ref: "#/components/schemas/Assignment" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /v1/role-assignments/{id}/end:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }, { $ref: "#/components/parameters/ID" }]
+    post:
+      tags: [roles]
+      operationId: endAssignment
+      summary: Mettre fin à une affectation (l'historique est conservé)
+      responses:
+        "200": { description: Terminée, content: { application/json: { schema: { $ref: "#/components/schemas/Assignment" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+components:
+  securitySchemes:
+    devToken:
+      type: http
+      scheme: bearer
+      description: Jeton de développement (CP_DEV_ADMIN_TOKEN), remplacé par OIDC en M2.
+
+  parameters:
+    Tenant:
+      name: X-Tenant
+      in: header
+      required: true
+      schema: { $ref: "#/components/schemas/Slug" }
+    ID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Valeur de `next_cursor` de la page précédente.
+      schema: { type: string, format: uuid }
+
+  responses:
+    BadRequest: { description: Requête invalide, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+    Unauthorized: { description: Jeton absent ou invalide, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+    NotFound: { description: Introuvable (ou appartenant à un autre tenant), content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+    Conflict: { description: Conflit, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+    Validation: { description: Champs invalides, content: { application/problem+json: { schema: { $ref: "#/components/schemas/Problem" } } } }
+
+  schemas:
+    Status:
+      type: object
+      properties: { status: { type: string } }
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string, description: Identifiant de requête }
+        errors: { type: object, additionalProperties: { type: string } }
+    Slug:
+      type: string
+      pattern: "^[a-z][a-z0-9-]{1,38}[a-z0-9]$"
+    Timestamps:
+      type: object
+      properties:
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    TenantSettings:
+      type: object
+      additionalProperties: false
+      required: [max_zone_depth, password_min_length, mfa_required]
+      properties:
+        max_zone_depth: { type: integer, minimum: 1, maximum: 10 }
+        password_min_length: { type: integer, minimum: 12, maximum: 128 }
+        mfa_required: { type: boolean }
+    TenantBranding:
+      type: object
+      additionalProperties: false
+      properties:
+        title: { type: string, maxLength: 100 }
+        logo_url: { type: string, format: uri, pattern: "^https://" }
+        primary_color: { type: string, pattern: "^#[0-9a-fA-F]{6}$" }
+        secondary_color: { type: string, pattern: "^#[0-9a-fA-F]{6}$" }
+    Tenant:
+      allOf:
+        - $ref: "#/components/schemas/Timestamps"
+        - type: object
+          required: [id, slug, name, status, settings, branding]
+          properties:
+            id: { type: string, format: uuid }
+            slug: { $ref: "#/components/schemas/Slug" }
+            name: { type: string }
+            status: { type: string, enum: [active, suspended] }
+            settings: { $ref: "#/components/schemas/TenantSettings" }
+            branding: { $ref: "#/components/schemas/TenantBranding" }
+    TenantCreate:
+      type: object
+      additionalProperties: false
+      required: [slug, name]
+      properties:
+        slug: { $ref: "#/components/schemas/Slug" }
+        name: { type: string, minLength: 1, maxLength: 200 }
+        template: { type: string, enum: [banque, retail] }
+        settings: { $ref: "#/components/schemas/TenantSettings" }
+        branding: { $ref: "#/components/schemas/TenantBranding" }
+    TenantUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        status: { type: string, enum: [active, suspended] }
+        settings: { $ref: "#/components/schemas/TenantSettings" }
+        branding: { $ref: "#/components/schemas/TenantBranding" }
+    TenantPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Tenant" } }
+        next_cursor: { type: [string, "null"] }
+
+    ZoneType:
+      type: object
+      required: [id, key, label, parent_type_id, level]
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: string }
+        label: { type: string }
+        parent_type_id: { type: [string, "null"], format: uuid }
+        level: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+    ZoneTypeCreate:
+      type: object
+      additionalProperties: false
+      required: [key, label]
+      properties:
+        key: { type: string, pattern: "^[a-z][a-z0-9_]{0,39}$" }
+        label: { type: string, minLength: 1, maxLength: 100 }
+        parent_type_id: { type: string, format: uuid }
+    ZoneTypeList:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/ZoneType" } } }
+
+    Zone:
+      allOf:
+        - $ref: "#/components/schemas/Timestamps"
+        - type: object
+          required: [id, type_id, parent_id, path, name, status]
+          properties:
+            id: { type: string, format: uuid }
+            type_id: { type: string, format: uuid }
+            parent_id: { type: [string, "null"], format: uuid }
+            path: { type: string, description: "Chemin ltree (identifiants stables, pas les noms)" }
+            name: { type: string }
+            status: { type: string, enum: [active, archived] }
+    ZoneCreate:
+      type: object
+      additionalProperties: false
+      required: [type_id, name]
+      properties:
+        type_id: { type: string, format: uuid }
+        parent_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 200 }
+    ZoneList:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/Zone" } } }
+    ZonePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/Zone" } }
+        next_cursor: { type: [string, "null"] }
+
+    User:
+      allOf:
+        - $ref: "#/components/schemas/Timestamps"
+        - type: object
+          required: [id, email, display_name, status]
+          properties:
+            id: { type: string, format: uuid }
+            external_id: { type: [string, "null"] }
+            email: { type: string, format: email }
+            display_name: { type: string }
+            status: { type: string, enum: [active, suspended, frozen, left] }
+    UserCreate:
+      type: object
+      additionalProperties: false
+      required: [email, display_name]
+      properties:
+        email: { type: string, format: email }
+        display_name: { type: string, minLength: 1, maxLength: 200 }
+        external_id: { type: string, maxLength: 200 }
+    UserUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name: { type: string, minLength: 1, maxLength: 200 }
+        status: { type: string, enum: [active, suspended, frozen, left] }
+    UserPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/User" } }
+        next_cursor: { type: [string, "null"] }
+    Membership:
+      type: object
+      required: [id, user_id, zone_id, kind, valid_from, valid_to]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        kind: { type: string, enum: [primary, secondary, temporary] }
+        valid_from: { type: string, format: date-time }
+        valid_to: { type: [string, "null"], format: date-time }
+    MembershipCreate:
+      type: object
+      additionalProperties: false
+      required: [zone_id]
+      properties:
+        zone_id: { type: string, format: uuid }
+        kind: { type: string, enum: [primary, secondary, temporary], default: primary }
+        valid_to: { type: string, format: date-time, description: Obligatoire pour kind=temporary }
+    MembershipList:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/Membership" } } }
+
+    Role:
+      type: object
+      required: [id, key, name, description, permissions]
+      properties:
+        id: { type: string, format: uuid }
+        key: { type: string }
+        name: { type: string }
+        description: { type: string }
+        permissions: { type: array, items: { type: string, pattern: "^[a-z][a-z0-9_]*(:[a-z][a-z0-9_]*)+$" } }
+        created_at: { type: string, format: date-time }
+    RoleCreate:
+      type: object
+      additionalProperties: false
+      required: [key, name]
+      properties:
+        key: { type: string, pattern: "^[a-z][a-z0-9_]{0,39}$" }
+        name: { type: string, minLength: 1, maxLength: 100 }
+        description: { type: string, maxLength: 500 }
+        permissions: { type: array, maxItems: 100, items: { type: string } }
+    RoleList:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/Role" } } }
+    Assignment:
+      type: object
+      required: [id, user_id, role_id, zone_id, inherit, reason, owner_user_id, valid_from, valid_to]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        role_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        inherit: { type: boolean }
+        reason: { type: string }
+        owner_user_id: { type: [string, "null"], format: uuid }
+        valid_from: { type: string, format: date-time }
+        valid_to: { type: [string, "null"], format: date-time }
+    AssignmentCreate:
+      type: object
+      additionalProperties: false
+      required: [user_id, role_id, zone_id, reason]
+      properties:
+        user_id: { type: string, format: uuid }
+        role_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        inherit: { type: boolean, default: true }
+        reason: { type: string, minLength: 3, maxLength: 500 }
+        owner_user_id: { type: string, format: uuid, description: Responsable du droit (différent du bénéficiaire) }
+        valid_to: { type: string, format: date-time }
+    AssignmentList:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/Assignment" } } }
+    EffectiveRole:
+      type: object
+      required: [role, assignment_id, from_zone_id, inherited]
+      properties:
+        role: { $ref: "#/components/schemas/Role" }
+        assignment_id: { type: string, format: uuid }
+        from_zone_id: { type: string, format: uuid }
+        inherited: { type: boolean }
+    EffectiveRoleList:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/EffectiveRole" } } }

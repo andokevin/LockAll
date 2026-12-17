@@ -1,0 +1,14 @@
+# Configuration gitleaks : règles par défaut + exceptions documentées.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Valeurs factices documentées (jamais de vrais secrets)"
+paths = [
+  '''deploy/compose/\.env\.example''',
+]
+regexes = [
+  '''migrator-test-only''',
+  '''app-test-only''',
+  '''test-dev-token-0123456789abcdef0123456789''',
+]
