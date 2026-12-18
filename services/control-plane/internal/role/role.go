@@ -16,6 +16,7 @@ import (
 
 	"github.com/andokevin/lockall/internal/db"
 	"github.com/andokevin/lockall/internal/httpx"
+	"github.com/andokevin/lockall/services/control-plane/internal/outbox"
 )
 
 // Role est un ensemble nommé de permissions.
@@ -194,7 +195,18 @@ func (s *Store) Assign(ctx context.Context, in AssignInput) (*Assignment, error)
 			INSERT INTO role_assignments (tenant_id, user_id, role_id, zone_id, inherit, reason, owner_user_id, valid_to)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING `+assignCols,
 			tenantID, in.UserID, in.RoleID, in.ZoneID, inherit, strings.TrimSpace(in.Reason), in.OwnerUserID, in.ValidTo))
-		return err
+		if err != nil {
+			return err
+		}
+		if err := outbox.BumpRights(ctx, tx, tenantID, []uuid.UUID{in.UserID}, nil); err != nil {
+			return err
+		}
+		if in.ValidTo != nil {
+			// À l'échéance, les claims doivent être recalculés sans attendre un autre changement.
+			at := in.ValidTo.Add(time.Second)
+			return outbox.Enqueue(ctx, tx, tenantID, outbox.KindUserExpire, in.UserID, &at)
+		}
+		return nil
 	})
 	if db.IsForeignKeyViolation(err) {
 		return nil, httpx.NotFound("user, role or zone")
@@ -211,7 +223,11 @@ func (s *Store) End(ctx context.Context, id uuid.UUID) (*Assignment, error) {
 			UPDATE role_assignments SET valid_to = now()
 			WHERE id = $1 AND (valid_to IS NULL OR valid_to > now())
 			RETURNING `+assignCols, id))
-		return err
+		if err != nil {
+			return err
+		}
+		tenantID, _ := db.TenantFrom(ctx)
+		return outbox.BumpRights(ctx, tx, tenantID, []uuid.UUID{out.UserID}, nil)
 	})
 	if db.IsNoRows(err) {
 		return nil, httpx.NotFound("active role assignment")

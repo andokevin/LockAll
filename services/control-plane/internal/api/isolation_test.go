@@ -8,6 +8,7 @@ package api_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -63,6 +64,14 @@ func TestIsolationAPI(t *testing.T) {
 	}
 }
 
+// systemTables : tables techniques qui portent un tenant_id mais sont lues par
+// un worker tous tenants confondus, donc SANS RLS. Chaque exception doit être
+// justifiée (ADR) et ne contenir que des identifiants : voir TestSystemTablesColumns.
+var systemTables = map[string][]string{
+	// Outbox de synchronisation IdP (ADR-0003) : identifiants et état technique uniquement.
+	"idp_outbox": {"aggregate_id", "attempts", "created_at", "id", "kind", "last_error", "locked_until", "not_before", "processed_at", "tenant_id"},
+}
+
 // Tables portant des données de tenant : chacune doit être protégée par RLS.
 func tenantTables(t *testing.T, ctx context.Context, conn *pgx.Conn) []string {
 	rows, err := conn.Query(ctx, `
@@ -73,9 +82,15 @@ func tenantTables(t *testing.T, ctx context.Context, conn *pgx.Conn) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	all, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		t.Fatal(err)
+	}
+	var names []string
+	for _, n := range all {
+		if _, system := systemTables[n]; !system {
+			names = append(names, n)
+		}
 	}
 	if len(names) < 6 {
 		t.Fatalf("only %d tenant tables found: %v", len(names), names)
@@ -234,4 +249,30 @@ func TestRLSRawSQL(t *testing.T) {
 			t.Fatalf("got %v, want ErrNoTenant", err)
 		}
 	})
+}
+
+// TestSystemTablesColumns verrouille le contenu des tables techniques sans RLS :
+// ajouter une colonne (par exemple une donnée personnelle) fait échouer ce test
+// et oblige à revoir la décision.
+func TestSystemTablesColumns(t *testing.T) {
+	c := newClient(t)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, c.db.AdminDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	for tbl, want := range systemTables {
+		rows, err := conn.Query(ctx, `SELECT column_name FROM information_schema.columns WHERE table_name = $1 ORDER BY column_name`, tbl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s columns changed:\n got  %v\n want %v\nUne table sans RLS ne doit contenir que des identifiants.", tbl, got, want)
+		}
+	}
 }

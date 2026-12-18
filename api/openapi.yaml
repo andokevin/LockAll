@@ -1,16 +1,21 @@
 openapi: 3.1.0
 info:
   title: Fanalahidy Control Plane API
-  version: 0.1.0
+  version: 0.2.0
   summary: Multi-tenant IAM where access follows responsibility.
   description: |
-    API du control plane de Fanalahidy (milestone M1).
+    API du control plane de Fanalahidy (milestone M2).
 
-    **Authentification (temporaire)** : jeton de développement `Authorization: Bearer <CP_DEV_ADMIN_TOKEN>`.
-    Il sera remplacé par des jetons OIDC émis par Authentik en M2.
+    **Authentification**
+    - Opérateur de la plateforme : jeton `Authorization: Bearer <CP_DEV_ADMIN_TOKEN>` (temporaire,
+      remplacé par un compte opérateur OIDC avec step-up en M7). Seul autorisé sur `/admin/*` et sur
+      les routes d'administration `/v1/*`.
+    - Utilisateur d'un tenant : access token OIDC émis par Authentik pour ce tenant (`iss`, `aud`,
+      claim `fanalahidy.tid` vérifiés). En M2, il donne accès à `GET /v1/me` ; l'autorisation fine
+      (Cedar) des autres routes arrive en M3.
 
-    **Tenant** : les routes `/v1/*` exigent l'en-tête `X-Tenant` (slug). En M2, le tenant viendra
-    du sous-domaine et sera vérifié contre le claim `tid` du jeton.
+    **Tenant** : les routes `/v1/*` exigent l'en-tête `X-Tenant` (slug). Pour un utilisateur, il doit
+    correspondre au tenant de son jeton : changer l'en-tête ne permet pas de changer de tenant.
 
     **Erreurs** : format Problem Details (RFC 9457), `application/problem+json`.
     Un objet d'un autre tenant répond 404, exactement comme un objet inexistant.
@@ -22,6 +27,7 @@ servers:
     description: Développement local (docker compose)
 security:
   - devToken: []
+  - oidc: []
 tags:
   - name: health
     description: Sondes liveness / readiness
@@ -102,6 +108,18 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "404": { $ref: "#/components/responses/NotFound" }
         "422": { $ref: "#/components/responses/Validation" }
+
+  /v1/me:
+    parameters: [{ $ref: "#/components/parameters/Tenant" }]
+    get:
+      tags: [users]
+      operationId: me
+      summary: Identité de l'appelant et fraîcheur des droits portés par son jeton
+      security: [{ oidc: [] }, { devToken: [] }]
+      responses:
+        "200": { description: Identité, content: { application/json: { schema: { $ref: "#/components/schemas/Me" } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /v1/zone-types:
     parameters: [{ $ref: "#/components/parameters/Tenant" }]
@@ -373,7 +391,12 @@ components:
     devToken:
       type: http
       scheme: bearer
-      description: Jeton de développement (CP_DEV_ADMIN_TOKEN), remplacé par OIDC en M2.
+      description: Jeton de l'opérateur de la plateforme (CP_DEV_ADMIN_TOKEN), temporaire.
+    oidc:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Access token OIDC émis par Authentik pour le tenant (claim `fanalahidy`).
 
   parameters:
     Tenant:
@@ -454,6 +477,15 @@ components:
             status: { type: string, enum: [active, suspended] }
             settings: { $ref: "#/components/schemas/TenantSettings" }
             branding: { $ref: "#/components/schemas/TenantBranding" }
+            idp:
+              type: object
+              description: État du provisionnement dans l'IdP
+              properties:
+                status: { type: string, enum: [pending, ready, failed] }
+                issuer: { type: [string, "null"] }
+                client_id: { type: [string, "null"] }
+                error: { type: [string, "null"] }
+                synced_at: { type: [string, "null"], format: date-time }
     TenantCreate:
       type: object
       additionalProperties: false
@@ -542,6 +574,7 @@ components:
             email: { type: string, format: email }
             display_name: { type: string }
             status: { type: string, enum: [active, suspended, frozen, left] }
+            rights_version: { type: integer, description: "Version des droits (claim zv du jeton)" }
     UserCreate:
       type: object
       additionalProperties: false
@@ -642,6 +675,36 @@ components:
         assignment_id: { type: string, format: uuid }
         from_zone_id: { type: string, format: uuid }
         inherited: { type: boolean }
+    ZoneClaim:
+      type: object
+      properties:
+        z: { type: string, format: uuid, description: Zone }
+        p: { type: string, description: Chemin ltree }
+        r: { type: array, items: { type: string }, description: Rôles }
+        i: { type: boolean, description: Hérité par les descendants }
+    Me:
+      type: object
+      required: [principal]
+      properties:
+        principal:
+          type: object
+          properties:
+            kind: { type: string, enum: [user, operator] }
+            sub: { type: string }
+            tenant_id: { type: string, format: uuid }
+            tenant: { type: string }
+            user_id: { type: string, format: uuid }
+            zv: { type: integer }
+            zones: { type: array, items: { $ref: "#/components/schemas/ZoneClaim" } }
+            zones_truncated: { type: boolean }
+            scopes: { type: array, items: { type: string } }
+            acr: { type: string }
+            auth_time: { type: string, format: date-time }
+            expires_at: { type: string, format: date-time }
+            jti: { type: string }
+        user: { $ref: "#/components/schemas/User" }
+        rights_version: { type: integer }
+        claims_fresh: { type: boolean, description: "Faux si les droits ont changé depuis l'émission du jeton" }
     EffectiveRoleList:
       type: object
       properties: { items: { type: array, items: { $ref: "#/components/schemas/EffectiveRole" } } }

@@ -13,12 +13,15 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/andokevin/lockall/internal/config"
 	"github.com/andokevin/lockall/internal/db"
+	"github.com/andokevin/lockall/internal/idp/authentik"
 	"github.com/andokevin/lockall/services/control-plane/internal/api"
+	"github.com/andokevin/lockall/services/control-plane/internal/idpsync"
 )
 
 type cfg struct {
@@ -28,6 +31,15 @@ type cfg struct {
 	AutoMigrate     bool
 	DevToken        string
 	ShutdownTimeout time.Duration
+
+	IDPProvider           string // authentik | none
+	AuthentikURL          string
+	AuthentikPublicURL    string
+	AuthentikToken        string
+	AuthentikBrandSuffix  string
+	AuthentikAppPasswords bool
+	OIDCRedirectURIs      []string
+	IDPSyncInterval       time.Duration
 }
 
 func load() (cfg, error) {
@@ -39,7 +51,19 @@ func load() (cfg, error) {
 		AutoMigrate:     l.Bool("CP_AUTO_MIGRATE", false),
 		DevToken:        l.Required("CP_DEV_ADMIN_TOKEN"),
 		ShutdownTimeout: l.Duration("CP_SHUTDOWN_TIMEOUT", 15*time.Second),
+
+		IDPProvider:           l.String("IDP_PROVIDER", "none"),
+		AuthentikURL:          l.String("AUTHENTIK_URL", ""),
+		AuthentikPublicURL:    l.String("AUTHENTIK_PUBLIC_URL", ""),
+		AuthentikToken:        l.String("AUTHENTIK_TOKEN", ""),
+		AuthentikBrandSuffix:  l.String("AUTHENTIK_BRAND_DOMAIN_SUFFIX", "authentik.localhost"),
+		AuthentikAppPasswords: l.Bool("AUTHENTIK_ALLOW_APP_PASSWORDS", false),
+		OIDCRedirectURIs:      strings.Split(l.String("OIDC_REDIRECT_URIS", "http://localhost:8085/callback"), ","),
+		IDPSyncInterval:       l.Duration("IDP_SYNC_INTERVAL", time.Second),
 	}
+	l.Check(c.IDPProvider == "none" || c.IDPProvider == "authentik", "IDP_PROVIDER must be none or authentik")
+	l.Check(c.IDPProvider != "authentik" || (c.AuthentikURL != "" && c.AuthentikToken != ""),
+		"AUTHENTIK_URL and AUTHENTIK_TOKEN are required when IDP_PROVIDER=authentik")
 	l.Check(len(c.DevToken) >= 32, "CP_DEV_ADMIN_TOKEN must be at least 32 characters")
 	l.Check(!c.AutoMigrate || c.MigrateURL != "", "MIGRATE_DATABASE_URL is required when CP_AUTO_MIGRATE=true")
 	return c, l.Err()
@@ -90,6 +114,24 @@ func run(args []string) error {
 		return err
 	}
 	defer pool.Close()
+
+	if c.IDPProvider == "authentik" {
+		adapter, err := authentik.New(authentik.Config{
+			URL: c.AuthentikURL, PublicURL: c.AuthentikPublicURL, Token: c.AuthentikToken,
+			BrandDomainSuffix: c.AuthentikBrandSuffix, AllowAppPasswords: c.AuthentikAppPasswords,
+		})
+		if err != nil {
+			return err
+		}
+		if c.AuthentikAppPasswords {
+			slog.Warn("AUTHENTIK_ALLOW_APP_PASSWORDS=true: client_credentials with app passwords is enabled (development only)")
+		}
+		worker := &idpsync.Worker{Pool: pool, Adapter: adapter, RedirectURIs: c.OIDCRedirectURIs, Interval: c.IDPSyncInterval}
+		go worker.Run(ctx)
+		slog.Info("idp sync worker started", "provider", "authentik", "url", c.AuthentikURL)
+	} else {
+		slog.Warn("IDP_PROVIDER=none: tenants are not provisioned in any IdP, OIDC logins are unavailable")
+	}
 
 	srv := &http.Server{
 		Addr:              c.Addr,

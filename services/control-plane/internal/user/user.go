@@ -15,6 +15,7 @@ import (
 
 	"github.com/andokevin/lockall/internal/db"
 	"github.com/andokevin/lockall/internal/httpx"
+	"github.com/andokevin/lockall/services/control-plane/internal/outbox"
 )
 
 // Statuts d'un utilisateur.
@@ -34,8 +35,10 @@ type User struct {
 	Email       string    `json:"email"`
 	DisplayName string    `json:"display_name"`
 	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	// RightsVersion augmente à chaque changement des Zone Claims (claim zv du jeton).
+	RightsVersion int64     `json:"rights_version"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 // Membership rattache un utilisateur à une zone pour une période.
@@ -53,11 +56,11 @@ type Store struct {
 	Pool *pgxpool.Pool
 }
 
-const cols = "id, external_id, email, display_name, status, created_at, updated_at"
+const cols = "id, external_id, email, display_name, status, rights_version, created_at, updated_at"
 
 func scan(row pgx.Row) (*User, error) {
 	var u User
-	return &u, row.Scan(&u.ID, &u.ExternalID, &u.Email, &u.DisplayName, &u.Status, &u.CreatedAt, &u.UpdatedAt)
+	return &u, row.Scan(&u.ID, &u.ExternalID, &u.Email, &u.DisplayName, &u.Status, &u.RightsVersion, &u.CreatedAt, &u.UpdatedAt)
 }
 
 // CreateInput est le corps de POST /v1/users.
@@ -104,7 +107,10 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (*User, error) {
 		out, err = scan(tx.QueryRow(ctx,
 			`INSERT INTO users (tenant_id, email, display_name, external_id) VALUES ($1, $2, $3, $4) RETURNING `+cols,
 			tenantID, email, strings.TrimSpace(in.DisplayName), in.ExternalID))
-		return err
+		if err != nil {
+			return err
+		}
+		return outbox.Enqueue(ctx, tx, tenantID, outbox.KindUserSync, out.ID, nil)
 	})
 	if db.IsUniqueViolation(err) {
 		return nil, httpx.Conflict("a user with this email already exists in this tenant")
@@ -175,7 +181,11 @@ func (s *Store) Update(ctx context.Context, id uuid.UUID, in UpdateInput) (*User
 				status       = COALESCE($3, status),
 				updated_at   = now()
 			WHERE id = $1 RETURNING `+cols, id, in.DisplayName, in.Status))
-		return err
+		if err != nil {
+			return err
+		}
+		tenantID, _ := db.TenantFrom(ctx)
+		return outbox.Enqueue(ctx, tx, tenantID, outbox.KindUserSync, out.ID, nil)
 	})
 	if db.IsNoRows(err) {
 		return nil, httpx.NotFound("user")

@@ -16,6 +16,7 @@ import (
 
 	"github.com/andokevin/lockall/internal/db"
 	"github.com/andokevin/lockall/internal/httpx"
+	"github.com/andokevin/lockall/services/control-plane/internal/outbox"
 )
 
 // Type est un niveau de la hiérarchie d'un tenant.
@@ -380,7 +381,24 @@ func (s *Store) Move(ctx context.Context, id, newParentID uuid.UUID) (*Zone, err
 		}
 		out, err = scanZone(tx.QueryRow(ctx,
 			`UPDATE zones SET parent_id = $2 WHERE id = $1 RETURNING `+zoneCols, id, newParentID))
-		return err
+		if err != nil {
+			return err
+		}
+		// Les chemins ont changé : les Zone Claims des utilisateurs ayant un rôle
+		// dans le sous-arbre déplacé doivent être recalculés.
+		rows, err := tx.Query(ctx, `
+			SELECT DISTINCT a.user_id FROM role_assignments a
+			JOIN zones z ON z.id = a.zone_id
+			WHERE z.path <@ $1::ltree AND (a.valid_to IS NULL OR a.valid_to > now())`, out.Path)
+		if err != nil {
+			return err
+		}
+		users, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+		if err != nil {
+			return err
+		}
+		tenantID, _ := db.TenantFrom(ctx)
+		return outbox.BumpRights(ctx, tx, tenantID, users, nil)
 	})
 	return out, err
 }

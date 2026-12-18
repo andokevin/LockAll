@@ -4,15 +4,16 @@ package api
 import (
 	"context"
 	"crypto/subtle"
+	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/andokevin/lockall/internal/authn"
 	"github.com/andokevin/lockall/internal/db"
 	"github.com/andokevin/lockall/internal/httpx"
 	"github.com/andokevin/lockall/services/control-plane/internal/role"
@@ -28,9 +29,12 @@ type Server struct {
 	Zones   *zone.Store
 	Users   *user.Store
 	Roles   *role.Store
-	// DevToken protège toute l'API tant que l'authentification OIDC (M2) n'existe
-	// pas. Ce n'est PAS un mécanisme de production.
+	// DevToken identifie l'opérateur de la plateforme (routes d'administration).
+	// Ce n'est PAS un mécanisme de production : il sera remplacé par un compte
+	// opérateur OIDC soumis au step-up (M7).
 	DevToken string
+	// Verifier valide les access tokens OIDC des utilisateurs des tenants.
+	Verifier *authn.Verifier
 }
 
 // New construit un serveur à partir d'un pool PostgreSQL (rôle applicatif).
@@ -42,6 +46,7 @@ func New(pool *pgxpool.Pool, devToken string) *Server {
 		Users:    &user.Store{Pool: pool},
 		Roles:    &role.Store{Pool: pool},
 		DevToken: devToken,
+		Verifier: authn.NewVerifier(),
 	}
 }
 
@@ -55,18 +60,22 @@ func (s *Server) Routes() http.Handler {
 	})
 	r.Get("/readyz", s.readyz)
 
-	r.Group(func(r chi.Router) {
+	r.Route("/admin/tenants", func(r chi.Router) {
 		r.Use(s.requireDevToken)
+		r.Get("/", s.listTenants)
+		r.Post("/", s.createTenant)
+		r.Get("/{slug}", s.getTenant)
+		r.Patch("/{slug}", s.updateTenant)
+	})
 
-		r.Route("/admin/tenants", func(r chi.Router) {
-			r.Get("/", s.listTenants)
-			r.Post("/", s.createTenant)
-			r.Get("/{slug}", s.getTenant)
-			r.Patch("/{slug}", s.updateTenant)
-		})
-
-		r.Route("/v1", func(r chi.Router) {
-			r.Use(s.resolveTenant)
+	r.Route("/v1", func(r chi.Router) {
+		// Opérateur (jeton de dev) ou utilisateur du tenant (access token OIDC).
+		r.Use(s.authenticate)
+		r.Get("/me", s.me)
+		// Administration du tenant : réservée à l'opérateur tant que l'autorisation
+		// fine (Cedar, M3) n'existe pas — sinon tout utilisateur pourrait se donner des rôles.
+		r.Group(func(r chi.Router) {
+			r.Use(requireOperator)
 			s.zoneRoutes(r)
 			s.userRoutes(r)
 			s.roleRoutes(r)
@@ -90,45 +99,123 @@ func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
-// requireDevToken exige "Authorization: Bearer <token de dev>", comparé en
-// temps constant. Remplacé par la validation OIDC en M2 (#40).
+func (s *Server) isDevToken(tok string) bool {
+	return s.DevToken != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.DevToken)) == 1
+}
+
+func unauthorized(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("WWW-Authenticate", `Bearer realm="fanalahidy"`)
+	httpx.WriteError(w, r, httpx.Unauthorized())
+}
+
+// requireDevToken exige le jeton de l'opérateur, comparé en temps constant.
 func (s *Server) requireDevToken(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || s.DevToken == "" || subtle.ConstantTimeCompare([]byte(got), []byte(s.DevToken)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="fanalahidy"`)
-			httpx.WriteError(w, r, httpx.Unauthorized())
+		tok, ok := authn.BearerToken(r.Header.Get("Authorization"))
+		if !ok || !s.isDevToken(tok) {
+			unauthorized(w, r)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// TenantHeader porte le slug du tenant en développement. En M2, le tenant
-// viendra du sous-domaine et sera vérifié contre le claim tid du jeton.
-const TenantHeader = "X-Tenant"
-
-// resolveTenant place le tenant courant dans le contexte. Toutes les données
-// lues ensuite passent par db.WithTenantTx, donc par la RLS.
-func (s *Server) resolveTenant(next http.Handler) http.Handler {
+func requireOperator(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p, ok := authn.From(r.Context()); !ok || p.Kind != authn.KindOperator {
+			httpx.WriteError(w, r, httpx.Forbidden())
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// authenticate identifie l'appelant d'une route /v1 et fixe le tenant :
+//   - jeton opérateur : le tenant vient de l'en-tête X-Tenant ;
+//   - access token OIDC : le jeton doit avoir été émis par l'IdP de ce tenant
+//     (iss, aud) et porter son identifiant (tid) — un en-tête X-Tenant falsifié
+//     ne permet donc pas de changer de tenant. L'utilisateur doit être actif.
+//
+// Pour un appelant non opérateur, tout échec répond 401 sans préciser si le
+// tenant existe (pas d'énumération).
+func (s *Server) authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok, ok := authn.BearerToken(r.Header.Get("Authorization"))
+		if !ok {
+			unauthorized(w, r)
+			return
+		}
+		operator := s.isDevToken(tok)
 		slug := r.Header.Get(TenantHeader)
 		if !tenant.ValidSlug(slug) {
-			httpx.WriteError(w, r, httpx.BadRequest("missing or invalid "+TenantHeader+" header"))
+			if operator {
+				httpx.WriteError(w, r, httpx.BadRequest("missing or invalid "+TenantHeader+" header"))
+			} else {
+				unauthorized(w, r)
+			}
 			return
 		}
 		t, err := s.Tenants.GetBySlug(r.Context(), slug)
+		if err != nil || t.Status != tenant.StatusActive {
+			switch {
+			case !operator:
+				unauthorized(w, r)
+			case err != nil:
+				httpx.WriteError(w, r, err)
+			default:
+				httpx.WriteError(w, r, httpx.Forbidden())
+			}
+			return
+		}
+		ctx := db.WithTenant(r.Context(), t.ID)
+		if operator {
+			p := &authn.Principal{Kind: authn.KindOperator, TenantID: t.ID, TenantSlug: t.Slug}
+			next.ServeHTTP(w, r.WithContext(authn.WithPrincipal(ctx, p)))
+			return
+		}
+		if t.IDP.Status != "ready" || t.IDP.Issuer == nil || t.IDP.ClientID == nil {
+			unauthorized(w, r)
+			return
+		}
+		p, err := s.Verifier.Verify(ctx, tok, authn.Expectation{
+			Issuer: *t.IDP.Issuer, Audience: *t.IDP.ClientID, TenantID: t.ID, TenantSlug: t.Slug,
+		})
+		if err != nil {
+			slog.InfoContext(ctx, "token rejected", "request_id", httpx.RequestID(ctx), "tenant", t.Slug, "reason", err.Error())
+			unauthorized(w, r)
+			return
+		}
+		u, err := s.Users.Get(ctx, p.UserID)
+		if err != nil || u.Status != "active" {
+			slog.InfoContext(ctx, "token rejected", "request_id", httpx.RequestID(ctx), "tenant", t.Slug, "reason", "user unknown or not active")
+			unauthorized(w, r)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(authn.WithPrincipal(ctx, p)))
+	})
+}
+
+// me renvoie l'identité de l'appelant et indique si les droits portés par le
+// jeton sont à jour (zv du jeton = version courante des droits).
+func (s *Server) me(w http.ResponseWriter, r *http.Request) {
+	p, _ := authn.From(r.Context())
+	out := map[string]any{"principal": p}
+	if p.Kind == authn.KindUser {
+		u, err := s.Users.Get(r.Context(), p.UserID)
 		if err != nil {
 			httpx.WriteError(w, r, err)
 			return
 		}
-		if t.Status != tenant.StatusActive {
-			httpx.WriteError(w, r, httpx.Forbidden())
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(db.WithTenant(r.Context(), t.ID)))
-	})
+		out["user"] = u
+		out["rights_version"] = u.RightsVersion
+		out["claims_fresh"] = p.RightsVersion == u.RightsVersion
+	}
+	httpx.WriteJSON(w, http.StatusOK, out)
 }
+
+// TenantHeader porte le slug du tenant. Pour un utilisateur, il est vérifié
+// contre le claim tid de son jeton : il ne peut pas servir à changer de tenant.
+const TenantHeader = "X-Tenant"
 
 // ---------- helpers ----------
 

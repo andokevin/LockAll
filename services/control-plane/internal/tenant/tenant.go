@@ -18,6 +18,7 @@ import (
 
 	"github.com/andokevin/lockall/internal/db"
 	"github.com/andokevin/lockall/internal/httpx"
+	"github.com/andokevin/lockall/services/control-plane/internal/outbox"
 )
 
 // Statuts possibles d'un tenant.
@@ -54,8 +55,18 @@ type Tenant struct {
 	Status    string    `json:"status"`
 	Settings  Settings  `json:"settings"`
 	Branding  Branding  `json:"branding"`
+	IDP       IDPState  `json:"idp"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// IDPState est l'état du provisionnement du tenant dans l'IdP.
+type IDPState struct {
+	Status   string     `json:"status"` // pending | ready | failed
+	Issuer   *string    `json:"issuer"`
+	ClientID *string    `json:"client_id"`
+	Error    *string    `json:"error,omitempty"`
+	SyncedAt *time.Time `json:"synced_at"`
 }
 
 var (
@@ -188,12 +199,13 @@ type Store struct {
 	Pool *pgxpool.Pool
 }
 
-const cols = "id, slug, name, status, settings, branding, created_at, updated_at"
+const cols = "id, slug, name, status, settings, branding, idp_status, idp_issuer, idp_client_id, idp_error, idp_synced_at, created_at, updated_at"
 
 func scan(row pgx.Row) (*Tenant, error) {
 	var t Tenant
 	var settings, branding []byte
-	if err := row.Scan(&t.ID, &t.Slug, &t.Name, &t.Status, &settings, &branding, &t.CreatedAt, &t.UpdatedAt); err != nil {
+	if err := row.Scan(&t.ID, &t.Slug, &t.Name, &t.Status, &settings, &branding,
+		&t.IDP.Status, &t.IDP.Issuer, &t.IDP.ClientID, &t.IDP.Error, &t.IDP.SyncedAt, &t.CreatedAt, &t.UpdatedAt); err != nil {
 		return nil, err
 	}
 	t.Settings = DefaultSettings()
@@ -221,6 +233,9 @@ func (s *Store) Create(ctx context.Context, in CreateInput) (*Tenant, error) {
 			`INSERT INTO tenants (slug, name, settings, branding) VALUES ($1, $2, $3, $4) RETURNING `+cols,
 			in.Slug, strings.TrimSpace(in.Name), settings, branding))
 		if err != nil {
+			return err
+		}
+		if err := outbox.Enqueue(ctx, tx, t.ID, outbox.KindTenantProvision, t.ID, nil); err != nil {
 			return err
 		}
 		if in.Template == "" {
@@ -294,15 +309,24 @@ func (s *Store) Update(ctx context.Context, slug string, in UpdateInput) (*Tenan
 	if in.Branding != nil {
 		branding, _ = json.Marshal(in.Branding)
 	}
-	t, err := scan(s.Pool.QueryRow(ctx, `
-		UPDATE tenants SET
-			name       = COALESCE($2, name),
-			status     = COALESCE($3, status),
-			settings   = COALESCE($4::jsonb, settings),
-			branding   = COALESCE($5::jsonb, branding),
-			updated_at = now()
-		WHERE slug = $1
-		RETURNING `+cols, slug, in.Name, in.Status, settings, branding))
+	var t *Tenant
+	err := pgx.BeginFunc(ctx, s.Pool, func(tx pgx.Tx) error {
+		var err error
+		t, err = scan(tx.QueryRow(ctx, `
+			UPDATE tenants SET
+				name       = COALESCE($2, name),
+				status     = COALESCE($3, status),
+				settings   = COALESCE($4::jsonb, settings),
+				branding   = COALESCE($5::jsonb, branding),
+				updated_at = now()
+			WHERE slug = $1
+			RETURNING `+cols, slug, in.Name, in.Status, settings, branding))
+		if err != nil {
+			return err
+		}
+		// Nom ou branding modifiés : l'IdP doit refléter le changement.
+		return outbox.Enqueue(ctx, tx, t.ID, outbox.KindTenantProvision, t.ID, nil)
+	})
 	if db.IsNoRows(err) {
 		return nil, httpx.NotFound("tenant")
 	}

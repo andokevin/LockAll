@@ -34,8 +34,14 @@ type resp struct {
 	Raw    string
 }
 
-// do envoie une requête authentifiée ; tenant vide = pas d'en-tête X-Tenant.
+// do envoie une requête avec le jeton opérateur ; tenant vide = pas d'en-tête X-Tenant.
 func (c *client) do(method, path, tenant string, body any) resp {
+	c.t.Helper()
+	return c.doAuth(method, path, tenant, "Bearer "+devToken, body)
+}
+
+// doAuth envoie une requête avec l'en-tête Authorization donné.
+func (c *client) doAuth(method, path, tenant, authorization string, body any) resp {
 	c.t.Helper()
 	var r io.Reader
 	switch b := body.(type) {
@@ -47,7 +53,7 @@ func (c *client) do(method, path, tenant string, body any) resp {
 		r = bytes.NewBuffer(buf)
 	}
 	req, _ := http.NewRequest(method, c.srv.URL+path, r)
-	req.Header.Set("Authorization", "Bearer "+devToken)
+	req.Header.Set("Authorization", authorization)
 	req.Header.Set("Content-Type", "application/json")
 	if tenant != "" {
 		req.Header.Set(api.TenantHeader, tenant)

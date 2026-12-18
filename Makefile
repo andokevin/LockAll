@@ -3,7 +3,7 @@ COMPOSE := docker compose -f deploy/compose/compose.yaml --env-file deploy/compo
 ENV_FILE := deploy/compose/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env up down reset logs ps psql build test test-unit test-cover lint fmt vet migrate-up migrate-down demo-m1 openapi-lint
+.PHONY: help env authentik-logs up down reset logs ps psql build test test-unit test-cover lint fmt vet migrate-up migrate-down demo-m1 openapi-lint
 
 help: ## Affiche cette aide
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -13,7 +13,11 @@ env: ## Crée deploy/compose/.env avec des secrets aléatoires (si absent)
 	  echo "POSTGRES_PASSWORD=$$(openssl rand -hex 16)"; \
 	  echo "FANALAHIDY_MIGRATOR_PASSWORD=$$(openssl rand -hex 16)"; \
 	  echo "FANALAHIDY_APP_PASSWORD=$$(openssl rand -hex 16)"; \
-	  echo "CP_DEV_ADMIN_TOKEN=$$(openssl rand -hex 32)" ) > $(ENV_FILE) && echo "$(ENV_FILE) créé"
+	  echo "CP_DEV_ADMIN_TOKEN=$$(openssl rand -hex 32)"; \
+	  echo "AUTHENTIK_DB_PASSWORD=$$(openssl rand -hex 16)"; \
+	  echo "AUTHENTIK_SECRET_KEY=$$(openssl rand -hex 40)"; \
+	  echo "AUTHENTIK_BOOTSTRAP_PASSWORD=$$(openssl rand -hex 12)"; \
+	  echo "AUTHENTIK_BOOTSTRAP_TOKEN=$$(openssl rand -hex 32)" ) > $(ENV_FILE) && echo "$(ENV_FILE) créé"
 
 up: env ## Démarre la stack (PostgreSQL + control plane)
 	$(COMPOSE) up -d --build --wait
@@ -23,6 +27,9 @@ down: ## Arrête la stack (les données sont conservées)
 
 reset: ## Arrête la stack et supprime les données
 	$(COMPOSE) down -v
+
+authentik-logs: ## Suit les logs d'Authentik
+	$(COMPOSE) logs -f authentik-server authentik-worker
 
 logs: ## Suit les logs
 	$(COMPOSE) logs -f
