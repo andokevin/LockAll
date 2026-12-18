@@ -3,7 +3,7 @@ COMPOSE := docker compose -f deploy/compose/compose.yaml --env-file deploy/compo
 ENV_FILE := deploy/compose/.env
 
 .DEFAULT_GOAL := help
-.PHONY: help env authentik-logs up down reset logs ps psql build test test-unit test-cover lint fmt vet migrate-up migrate-down demo-m1 openapi-lint
+.PHONY: help env authentik-logs up down reset logs ps psql build test test-unit test-cover lint fmt vet migrate-up migrate-down demo-m1 demo-m2 test-authentik openapi-lint
 
 help: ## Affiche cette aide
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -19,7 +19,7 @@ env: ## Crée deploy/compose/.env avec des secrets aléatoires (si absent)
 	  echo "AUTHENTIK_BOOTSTRAP_PASSWORD=$$(openssl rand -hex 12)"; \
 	  echo "AUTHENTIK_BOOTSTRAP_TOKEN=$$(openssl rand -hex 32)" ) > $(ENV_FILE) && echo "$(ENV_FILE) créé"
 
-up: env ## Démarre la stack (PostgreSQL + control plane)
+up: env ## Démarre la stack (PostgreSQL, Authentik, control plane)
 	$(COMPOSE) up -d --build --wait
 
 down: ## Arrête la stack (les données sont conservées)
@@ -70,6 +70,13 @@ migrate-down: env ## Annule la dernière migration
 
 demo-m1: ## Démo du milestone M1 (stack démarrée)
 	./scripts/demo-m1.sh
+
+demo-m2: ## Démo du milestone M2 : Authentik, OIDC, Zone Claims (stack démarrée)
+	./scripts/demo-m2.sh
+
+test-authentik: ## Test d'intégration de l'adaptateur contre l'Authentik du Compose
+	AUTHENTIK_TEST_URL=http://authentik.localhost:9000 AUTHENTIK_TEST_TOKEN=$$(grep '^AUTHENTIK_BOOTSTRAP_TOKEN=' $(ENV_FILE) | cut -d= -f2) \
+	  go test -count=1 -v ./internal/idp/authentik/
 
 openapi-lint: ## Valide api/openapi.yaml
 	npx --yes @redocly/cli@latest lint api/openapi.yaml
